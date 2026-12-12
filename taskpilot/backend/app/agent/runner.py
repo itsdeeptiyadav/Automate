@@ -1,22 +1,3 @@
-"""The agent as a LangGraph state machine.
-
-    START -> plan -> decide -> guard -> execute -> decide ...        (tool loop)
-                       |         |-> await_approval (interrupt) -> execute
-                       |-> verify -> END                              (LLM said "finish")
-                       |-> ask -> await_input (interrupt) -> plan | decide
-                       |-> END                                        (failed / cancelled)
-
-The LLM decides *what* to do next (nodes `plan` and `decide`); deterministic code validates arguments,
-enforces permissions and approvals, executes tools, retries transient errors and performs the final
-verification (nodes `guard`, `execute`, `verify`).
-
-Human-in-the-loop uses LangGraph's `interrupt()`. The graph pauses at `await_approval` / `await_input`,
-its state is saved by a SQLite checkpointer (so a pause survives a server restart), and the API resumes it
-with `Command(resume=...)`. The `tasks` / `task_events` tables remain the projection the UI reads.
-
-Rule for interrupt nodes: everything before `interrupt()` re-runs on resume, so those nodes have no side
-effects before it (the side effects live in the node that routes to them).
-"""
 from __future__ import annotations
 
 import json
@@ -42,32 +23,26 @@ from app.schemas.agent import Decision, DecisionContext, Plan
 from app.tools.base import ToolContext, ToolFailure, ToolRegistry, ToolResult, canonical_key
 
 log = logging.getLogger("taskpilot.agent")
-
 PARAM_FOR_TYPE = {"invoice_ingest": "company", "file_search": "keyword", "document_qa": "question"}
-# These parameters are names/keywords copied from the user's text, so an invented value is rejected.
-# A document question is free text a model may legitimately rephrase, so it is not checked this way.
 MUST_APPEAR_IN_TEXT = {"invoice_ingest", "file_search"}
 MAX_OBS_CHARS = 20000
-# Only the tools the workflow needs go into the prompt (smaller prompt = faster and less truncation).
 TOOLS_FOR_TYPE = {
     "invoice_ingest": {"get_latest_invoice", "search_internal_invoices", "create_invoice_record", "verify_invoice_record", "get_invoice_record", "read_invoice"},
     "file_search": {"search_file_contents", "read_text_file"},
     "document_qa": {"search_documents", "read_document", "list_documents"},
 }
 NODES = ["plan", "decide", "guard", "await_approval", "execute", "verify", "ask", "await_input"]
-
-
 class TaskState(TypedDict, total=False):
     """Graph state. Plain JSON types only, so any checkpointer can store it."""
 
-    plan: Optional[dict]        # Plan.model_dump()
-    facts: dict                 # working memory merged in by deterministic code
-    history: list               # observations (tool results) so far
-    decision: dict              # latest Decision.model_dump()
-    call: Optional[dict]        # the tool call being executed {tool, args, key, step, thought}
-    pending: Optional[dict]     # write call waiting for human approval
-    ask: dict                   # {"question": str, "stage": "plan" | "decide"}
-    route: str                  # the next hop, chosen by the node that just ran
+    plan: Optional[dict]        
+    facts: dict                 
+    history: list              
+    decision: dict              
+    call: Optional[dict]        
+    pending: Optional[dict]     
+    ask: dict                  
+    route: str                  
 
 
 def build_checkpointer(settings: Settings):
@@ -93,9 +68,7 @@ class _TaskRun:
         self.llm = llm
         self.registry = registry
         self.checkpointer = checkpointer if checkpointer is not None else InMemorySaver()
-        self.started = time.monotonic()  # time spent waiting for a human does not count against the limit
-
-    # ------------------------------------------------------------------ entry points
+        self.started = time.monotonic()  
     def run(self, task_id: str) -> None:
         self._execute_graph(task_id, resume=None)
 
@@ -129,8 +102,6 @@ class _TaskRun:
             except Exception as exc:  # noqa: BLE001
                 log.exception("agent crashed")
                 self._fail("internal_error", f"{type(exc).__name__}: {exc}", ErrorType.INTERNAL)
-
-    # ------------------------------------------------------------------ graph
     def build_graph(self):
         g = StateGraph(TaskState)
         g.add_node("plan", self.n_plan)
@@ -153,8 +124,6 @@ class _TaskRun:
         g.add_conditional_edges("await_input", route, {"plan": "plan", "decide": "decide"})
         g.add_edge("verify", END)
         return g.compile(checkpointer=self.checkpointer)
-
-    # ------------------------------------------------------------------ helpers
     def emit(self, type_: EventType, title: str, payload: Optional[dict] = None, step: Optional[int] = None, tool: Optional[str] = None):
         add_event(self.db, self.task.id, type_.value, title, payload, step, tool)
 
@@ -210,8 +179,6 @@ class _TaskRun:
     @staticmethod
     def _mem_update(mem: dict) -> dict[str, Any]:
         return {"facts": mem["facts"], "history": mem["history"]}
-
-    # ------------------------------------------------------------------ node: plan
     def n_plan(self, state: TaskState) -> dict:
         t = self.task
         if self._cancelled():
@@ -252,8 +219,6 @@ class _TaskRun:
                 ErrorType.VALIDATION,
             )
         return {"plan": plan.model_dump(), "route": "decide"}
-
-    # ------------------------------------------------------------------ node: decide
     def _context(self, plan: Plan, mem: dict) -> DecisionContext:
         return DecisionContext(
             task_text=self.task.text,
@@ -316,8 +281,6 @@ class _TaskRun:
         if self._loop_detected(decision, mem):
             return self._end("loop_detected", "The agent repeated the same action too many times.", ErrorType.INTERNAL)
         return {"decision": decision.model_dump(), "route": "guard"}
-
-    # ------------------------------------------------------------------ node: guard (validate, permit, approve?)
     def n_guard(self, state: TaskState) -> dict:
         t = self.task
         d = Decision.model_validate(state["decision"])
@@ -361,7 +324,6 @@ class _TaskRun:
             return {"call": call, "pending": call, "route": "approve"}
         return {"call": call, "route": "execute"}
 
-    # ------------------------------------------------------------------ node: await_approval (interrupt)
     def n_await_approval(self, state: TaskState) -> dict:
         pending = state["pending"] or {}
         # Pauses here. Resumed by the API with {"key": <hash of the exact call>} once the human approves.
@@ -374,13 +336,11 @@ class _TaskRun:
             tool, args = self.registry.prepare(pending["tool"], pending["args"])
         except ToolFailure as exc:
             return self._end("approval_invalid", exc.message, ErrorType.VALIDATION)
-        if canonical_key(tool.name, args) != t.approved_key:  # approval is bound to the exact call
+        if canonical_key(tool.name, args) != t.approved_key: 
             return self._end("approval_mismatch", "Approved action does not match the pending action.", ErrorType.PERMISSION)
         t.pending_action = None
         self.db.commit()
         return {"call": pending, "pending": None, "route": "execute"}
-
-    # ------------------------------------------------------------------ node: execute
     def n_execute(self, state: TaskState) -> dict:
         call = state["call"] or {}
         mem = self._mem(state)
@@ -390,7 +350,7 @@ class _TaskRun:
             self._fail("internal_error", exc.message, ErrorType.INTERNAL)
             return {"route": "end"}
         self._execute(tool, args, args.model_dump(mode="json"), call.get("step", self.task.step_count), mem)
-        if self.task.approved_key:  # an approval is single use
+        if self.task.approved_key: 
             self.task.approved_key = None
             self.db.commit()
         return {**self._mem_update(mem), "call": None, "route": "decide"}
@@ -443,10 +403,8 @@ class _TaskRun:
             "error": r.error,
         }
         mem["history"] = [*mem["history"], obs]
-        self.task.memory = {"facts": mem["facts"], "history": mem["history"]}  # mirror for the UI / API
+        self.task.memory = {"facts": mem["facts"], "history": mem["history"]} 
         self.db.commit()
-
-    # ------------------------------------------------------------------ nodes: ask / await_input (interrupt)
     def n_ask(self, state: TaskState) -> dict:
         self._needs_input(state["ask"]["question"])
         return {}
@@ -457,21 +415,19 @@ class _TaskRun:
         msg = str((answer or {}).get("message", "")).strip()
         t = self.task
         self.db.refresh(t)
-        if ask["stage"] == "plan":  # the task itself was ambiguous: plan again with the clarification
+        if ask["stage"] == "plan": 
             t.text = f"{t.text}\n\nUser clarification: {msg}"
             t.plan, t.task_type, t.result = None, None, None
             t.memory, t.step_count = {"facts": {}, "history": []}, 0
             self.db.commit()
             return {"plan": None, "facts": {}, "history": [], "route": "plan"}
-        mem = self._mem(state)  # the agent asked mid-run: record the answer and carry on
+        mem = self._mem(state) 
         t.result = None
         mem["facts"] = {**mem["facts"], "user_answer": msg}
         t.step_count += 1
         self.db.commit()
         self._observe(mem, t.step_count, "ask_user", {}, ToolResult(summary=f"The user answered: {msg}", data={"answer": msg}))
         return {**self._mem_update(mem), "route": "decide"}
-
-    # ------------------------------------------------------------------ node: verify
     def n_verify(self, state: TaskState) -> dict:
         plan = Plan.model_validate(state["plan"])
         decision = Decision.model_validate(state["decision"])

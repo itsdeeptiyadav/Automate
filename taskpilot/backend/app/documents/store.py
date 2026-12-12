@@ -1,31 +1,23 @@
-"""Persist uploaded documents: validate, extract text, chunk, store on disk and in SQLite."""
 from __future__ import annotations
-
 import hashlib
 import re
 from pathlib import Path
 from typing import BinaryIO, Optional
-
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
-
 from app.config import Settings
 from app.documents.chunking import chunk_text
 from app.documents.extract import ExtractError, extract_text, kind_for
 from app.documents.search import bm25_search
 from app.models.entities import Document, DocumentChunk
 
-
 class DocumentError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status, self.message = status, message
-
-
 def _safe_stem(filename: str) -> str:
     stem = Path(filename.replace("\\", "/")).stem
     return re.sub(r"[^A-Za-z0-9._-]+", "_", stem)[:60].strip("._") or "document"
-
 
 def save_document(db: Session, settings: Settings, filename: str, fileobj: BinaryIO) -> Document:
     kind = kind_for(filename)
